@@ -9,17 +9,20 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Gravity
@@ -52,7 +55,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 startService(serviceIntent)
             }
-            statusText.text = "Tracker running in background."
+            statusText.text = "Tracker running with floating overlay."
         } else {
             statusText.text = "Screen capture permission denied."
         }
@@ -78,7 +81,16 @@ class MainActivity : AppCompatActivity() {
         val startButton = Button(this).apply {
             text = "Start Screen Tracker"
             setOnClickListener {
-                captureLauncher.launch(projectionManager.createScreenCaptureIntent())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this@MainActivity)) {
+                    statusText.text = "Enable 'Display over other apps' first, then tap Start again."
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                    startActivity(intent)
+                } else {
+                    captureLauncher.launch(projectionManager.createScreenCaptureIntent())
+                }
             }
         }
 
@@ -110,6 +122,8 @@ class ScreenCaptureService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var windowManager: WindowManager? = null
+    private var overlayView: TextView? = null
     private val handler = Handler(Looper.getMainLooper())
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
@@ -123,6 +137,43 @@ class ScreenCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        showOverlay()
+    }
+
+    private fun showOverlay() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) return
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        val textView = TextView(this).apply {
+            text = "TLI Tracker: waiting for text..."
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#AA000000"))
+            textSize = 11f
+            setPadding(20, 14, 20, 14)
+            maxLines = 4
+        }
+
+        val layoutFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            layoutFlag,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 24
+            y = 120
+        }
+
+        windowManager?.addView(textView, params)
+        overlayView = textView
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -198,9 +249,12 @@ class ScreenCaptureService : Service() {
             val inputImage = InputImage.fromBitmap(bitmap, 0)
             recognizer.process(inputImage)
                 .addOnSuccessListener { visionText ->
-                    val text = visionText.text
+                    val text = visionText.text.replace("\n", " ").trim()
                     if (text.isNotBlank()) {
                         Log.d(TAG, "OCR Text: ${text.take(200)}")
+                        handler.post {
+                            overlayView?.text = "TLI: ${text.take(120)}"
+                        }
                     }
                     bitmap.recycle()
                 }
@@ -237,6 +291,8 @@ class ScreenCaptureService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacks(captureRunnable)
+        overlayView?.let { windowManager?.removeView(it) }
+        overlayView = null
         virtualDisplay?.release()
         imageReader?.close()
         mediaProjection?.stop()
